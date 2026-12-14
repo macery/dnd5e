@@ -27,6 +27,10 @@ struct TurnState {
     bool reckless = false;                // Reckless Attack: advantage on STR melee attacks this turn
     bool martial_advantage_used = false;  // a Hobgoblin's once-per-turn extra damage
     bool colossus_slayer_used = false;    // a Hunter's once-per-turn extra damage
+    // On a battle map (docs/battle-map.md): feet of movement left, and whether
+    // this turn's movement provokes opportunity attacks.
+    int movement_left = 0;
+    bool disengaged = false;
 };
 
 // Why `spell` can't be cast right now, or nullopt if it can. The spell's own

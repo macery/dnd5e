@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <cctype>
+#include <climits>
+#include <cstdlib>
 #include <map>
 #include <set>
 
@@ -131,6 +133,11 @@ void Encounter::add_character(const Character& character, std::vector<Spell> kno
     combatant.damage_dice_sides = weapon.damage_dice_sides;
     combatant.damage_bonus = weapon.damage_bonus;
     combatant.melee_attack = weapon.melee;
+    combatant.speed = walking_speed(character, race_name, inventory);
+    if (race_name == "Halfling" || race_name == "Gnome") combatant.size = CreatureSize::Small;
+    combatant.reach_ft = weapon.reach_ft;
+    combatant.range_ft = weapon.range_ft;
+    combatant.long_range_ft = weapon.long_range_ft;
     combatant.armor_not_proficient = wearing_armor_without_proficiency(class_name, inventory, character.subclass);
     combatant.attacks_per_action = attacks_per_attack_action(class_name, character.level);
     if (class_name == "Warlock" && character.level >= 5 && has_thirsting_blade(character) && weapon.melee &&
@@ -215,6 +222,9 @@ void Encounter::add_monsters(const Monster& monster, int count) {
         combatant.traits = monster.traits;
         combatant.xp = xp_for_challenge_rating(monster.challenge_rating);
         combatant.challenge_rating = monster.challenge_rating;
+        combatant.speed = monster.speed;
+        combatant.size = monster.size;
+        combatant.size_squares = size_in_squares(monster.size);
         combatant.breath = monster.breath;
         combatant.spellcasting = monster.spellcasting;
         combatant.ability_scores = {monster.strength,     monster.dexterity, monster.constitution,
@@ -437,6 +447,289 @@ EncounterRating Encounter::difficulty() const {
     return rate_encounter(party_levels, monster_xp);
 }
 
+// --- The battle map (docs/battle-map.md) ---------------------------------------
+
+void Encounter::set_map(BattleMap map) {
+    map_ = std::move(map);
+}
+
+bool Encounter::set_position(int index, Square square) {
+    if (!map_ || index < 0 || index >= static_cast<int>(combatants_.size())) return false;
+    Combatant& combatant = combatants_[static_cast<size_t>(index)];
+    Footprint space{square, combatant.size_squares};
+    for (int dy = 0; dy < space.size; ++dy) {
+        for (int dx = 0; dx < space.size; ++dx) {
+            if (map_->terrain({square.x + dx, square.y + dy}) == Terrain::Wall) return false;
+        }
+    }
+    for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
+        if (i != index && occupies_space(i) && overlaps(space, footprint(i))) return false;
+    }
+    combatant.position = square;
+    combatant.placed = true;
+    return true;
+}
+
+Footprint Encounter::footprint(int index) const {
+    const Combatant& combatant = combatants_.at(static_cast<size_t>(index));
+    return {combatant.position, combatant.size_squares};
+}
+
+int Encounter::distance_between(int a, int b) const {
+    if (!map_) return 0;
+    return distance_ft(footprint(a), footprint(b));
+}
+
+bool Encounter::within(int a, int b, int feet) const {
+    if (!map_ || a < 0 || b < 0) return true;
+    return distance_between(a, b) <= feet;
+}
+
+bool Encounter::weapon_reaches(int attacker, int target) const {
+    if (!map_) return true;
+    const Combatant& self = combatants_[static_cast<size_t>(attacker)];
+    int distance = distance_between(attacker, target);
+    auto limit = [](bool melee, int reach, int long_range) {
+        return melee ? reach : long_range > 0 ? long_range : INT_MAX;
+    };
+    if (!self.is_character || self.druid_form) {  // a stat block's attacks: any of them
+        return std::any_of(self.monster_attacks.begin(), self.monster_attacks.end(), [&](const MonsterAttack& stat) {
+            return distance <= limit(!stat.ranged, stat.reach_ft, stat.long_range_ft);
+        });
+    }
+    return distance <= limit(self.melee_attack, self.reach_ft, self.long_range_ft);
+}
+
+int Encounter::current_speed(int index) const {
+    const Combatant& self = combatants_.at(static_cast<size_t>(index));
+    if (self.current_hp <= 0 || self.exhaustion >= 5) return 0;
+    for (auto condition : {Condition::Grappled, Condition::Restrained, Condition::Paralyzed, Condition::Petrified,
+                           Condition::Stunned, Condition::Unconscious}) {
+        if (has_condition(effects_, index, condition)) return 0;
+    }
+    int speed = self.speed;
+    if (self.exhaustion >= 2) speed /= 2;
+    for (const auto& effect : effects_) {
+        if (effect.target == index && effect.kind == EffectKind::SpeedReduction) speed -= effect.amount;
+    }
+    return std::max(0, speed);
+}
+
+bool Encounter::occupies_space(int index) const {
+    const Combatant& self = combatants_[static_cast<size_t>(index)];
+    if (!self.placed || self.death_saves.dead) return false;
+    if (self.is_character || self.ally) return true;  // a body that's down still fills its square
+    return self.current_hp > 0;
+}
+
+std::vector<Obstacle> Encounter::obstacles_for(int mover) const {
+    std::vector<Obstacle> obstacles;
+    const Combatant& self = combatants_[static_cast<size_t>(mover)];
+    for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
+        if (i == mover || !occupies_space(i)) continue;
+        const Combatant& other = combatants_[static_cast<size_t>(i)];
+        // A hostile creature blocks the way unless it's two sizes bigger or smaller (PHB ch. 9).
+        int sizes_apart = std::abs(static_cast<int>(other.size) - static_cast<int>(self.size));
+        bool passable = party_side(other) == party_side(self) || sizes_apart >= 2;
+        obstacles.push_back({footprint(i), passable});
+    }
+    return obstacles;
+}
+
+void Encounter::place_combatants() {
+    // The two sides' front lines start 40 feet apart across the middle of the
+    // map; more combatants fill columns further back, from the middle row out.
+    const int middle = map_->width() / 2;
+    for (int side = 0; side < 2; ++side) {  // 0: the party, on the left; 1: the monsters, on the right
+        for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
+            const Combatant& combatant = combatants_[static_cast<size_t>(i)];
+            if (combatant.placed || party_side(combatant) != (side == 0)) continue;
+            int size = combatant.size_squares;
+            bool done = false;
+            for (int column = 0; column < map_->width() && !done; ++column) {
+                int x = side == 0 ? middle - 3 - size - column : middle + 4 + column;
+                if (x < 0 || x + size > map_->width()) continue;
+                for (int k = 0; k < map_->height() && !done; ++k) {
+                    int offset = (k + 1) / 2 * (k % 2 == 1 ? -1 : 1);  // 0, -1, +1, -2, +2, ...
+                    int y = (map_->height() - size) / 2 + offset;
+                    if (y < 0 || y + size > map_->height()) continue;
+                    done = set_position(i, {x, y});
+                }
+            }
+        }
+    }
+}
+
+std::vector<Square> Encounter::move_destinations() const {
+    if (!map_ || !character_can_act()) return {};
+    int index = current_index();
+    const Combatant& self = combatants_[static_cast<size_t>(index)];
+    MoveField field(*map_, self.size_squares, self.position, obstacles_for(index), turn_.movement_left);
+    return field.destinations();
+}
+
+bool Encounter::move_to(Square destination) {
+    if (!map_ || !character_can_act()) return false;
+    int index = current_index();
+    Combatant& self = combatants_[static_cast<size_t>(index)];
+    if (destination == self.position) return false;
+    MoveField field(*map_, self.size_squares, self.position, obstacles_for(index), turn_.movement_left);
+    if (!field.can_end(destination)) {
+        log(self.name + " can't move to " + square_name(destination) + " (" + std::to_string(turn_.movement_left) +
+            " ft of movement left).");
+        return false;
+    }
+    turn_.movement_left -= walk(index, field.path_to(destination), field);
+    check_for_victory_or_defeat();
+    return true;
+}
+
+int Encounter::walk(int mover, const std::vector<Square>& path, const MoveField& field) {
+    Combatant& self = combatants_[static_cast<size_t>(mover)];
+    bool disengaged = mover == current_index() && turn_.disengaged;
+    int walked = 0;
+    int segment = 0;
+    auto log_segment = [&]() {
+        if (segment > 0) {
+            log(self.name + " moves " + std::to_string(segment) + " ft to " + square_name(self.position) + ".");
+        }
+        segment = 0;
+    };
+    for (Square next : path) {
+        int step = field.cost(next) - field.cost(self.position);
+        if (!disengaged) {
+            Footprint from = footprint(mover);
+            Footprint to{next, self.size_squares};
+            for (int reactor = 0; reactor < static_cast<int>(combatants_.size()); ++reactor) {
+                if (reactor == mover) continue;
+                auto opportunity = opportunity_attack_for(reactor, mover);
+                if (!opportunity) continue;
+                int reach = opportunity->first.reach_ft;
+                // Only leaving its reach provokes, not moving around inside it.
+                if (distance_ft(from, footprint(reactor)) > reach || distance_ft(to, footprint(reactor)) <= reach) {
+                    continue;
+                }
+                log_segment();
+                Combatant& attacker = combatants_[static_cast<size_t>(reactor)];
+                attacker.reaction_used = true;
+                log(attacker.name + " makes an opportunity attack as " + self.name + " moves away.");
+                weapon_attack(reactor, mover, opportunity->first, 0, opportunity->second);
+                check_for_victory_or_defeat();
+                if (status_ != EncounterStatus::InProgress || self.current_hp <= 0 ||
+                    is_incapacitated(effects_, mover)) {
+                    return walked;
+                }
+            }
+        }
+        self.position = next;
+        walked += step;
+        segment += step;
+    }
+    log_segment();
+    return walked;
+}
+
+std::optional<std::pair<WeaponAttack, const MonsterAttack*>> Encounter::opportunity_attack_for(int reactor,
+                                                                                             int mover) const {
+    const Combatant& self = combatants_[static_cast<size_t>(reactor)];
+    const Combatant& target = combatants_[static_cast<size_t>(mover)];
+    if (!self.placed || party_side(self) == party_side(target)) return std::nullopt;
+    if (self.current_hp <= 0 || self.death_saves.dead || self.reaction_used) return std::nullopt;
+    if (is_incapacitated(effects_, reactor) || has_effect(effects_, reactor, EffectKind::Turned)) return std::nullopt;
+    if (charmed_by(reactor, mover)) return std::nullopt;
+    if (self.is_character && !auto_reactions_) return std::nullopt;  // the combat screen's reactions checkbox
+    if (!self.is_character || self.druid_form) {
+        for (const auto& stat : self.monster_attacks) {
+            if (stat.ranged) continue;
+            WeaponAttack attack;
+            attack.name = stat.name;
+            attack.attack_bonus = stat.attack_bonus;
+            attack.damage_dice_count = stat.damage_dice_count;
+            attack.damage_dice_sides = stat.damage_dice_sides;
+            attack.damage_bonus = stat.damage_bonus;
+            attack.damage_type = stat.damage_type;
+            attack.reach_ft = stat.reach_ft;
+            return std::make_pair(attack, &stat);
+        }
+        return std::nullopt;
+    }
+    if (!self.melee_attack) return std::nullopt;  // a bow or crossbow can't make one
+    WeaponAttack attack;
+    attack.name = self.attack_name;
+    attack.attack_bonus = self.attack_bonus;
+    attack.damage_dice_count = self.damage_dice_count;
+    attack.damage_dice_sides = self.damage_dice_sides;
+    attack.damage_bonus = self.damage_bonus;
+    attack.uses_strength = self.attack_uses_strength;
+    attack.finesse_or_ranged = self.attack_finesse_or_ranged;
+    attack.martial_arts = self.attack_martial_arts;
+    attack.great_weapon_fighting = self.attack_great_weapon_fighting;
+    attack.magical = self.attack_magical;
+    attack.damage_type = self.attack_damage_type;
+    attack.reach_ft = self.reach_ft;
+    return std::make_pair(attack, static_cast<const MonsterAttack*>(nullptr));
+}
+
+std::vector<int> Encounter::reachable_within(int monster, const std::vector<int>& candidates, int range_ft,
+                                            int budget_ft) const {
+    const Combatant& self = combatants_[static_cast<size_t>(monster)];
+    MoveField field(*map_, self.size_squares, self.position, obstacles_for(monster), budget_ft);
+    std::vector<Square> spots = field.destinations();
+    std::vector<int> reachable;
+    for (int index : candidates) {
+        Footprint goal = footprint(index);
+        bool any = std::any_of(spots.begin(), spots.end(), [&](Square at) {
+            return distance_ft({at, self.size_squares}, goal) <= range_ft;
+        });
+        if (any) reachable.push_back(index);
+    }
+    return reachable;
+}
+
+bool Encounter::approach(int monster, int target, int range_ft, int long_range_ft) {
+    Combatant& self = combatants_[static_cast<size_t>(monster)];
+    const Footprint goal = footprint(target);
+    const int now = distance_ft(footprint(monster), goal);
+    if (now <= range_ft) return true;
+
+    // The cheapest place within range, however far.
+    MoveField field(*map_, self.size_squares, self.position, obstacles_for(monster));
+    Square best;
+    int best_cost = -1;
+    for (Square at : field.destinations()) {
+        if (distance_ft({at, self.size_squares}, goal) > range_ft) continue;
+        int cost = field.cost(at);
+        if (best_cost < 0 || cost < best_cost) {
+            best = at;
+            best_cost = cost;
+        }
+    }
+    const int speed = turn_.movement_left;
+    if (best_cost >= 0 && best_cost <= speed) {
+        walk(monster, field.path_to(best), field);
+        return status_ == EncounterStatus::InProgress && self.current_hp > 0 && !is_incapacitated(effects_, monster) &&
+               distance_ft(footprint(monster), goal) <= range_ft;
+    }
+    if (now <= long_range_ft) return true;  // too far to close in, but it can shoot from here
+    const std::string& name = combatants_[static_cast<size_t>(target)].name;
+    if (best_cost < 0 || speed <= 0) {
+        log(self.name + (speed <= 0 ? " can't move" : " can't find a way") + " to reach " + name + ".");
+        return false;
+    }
+    // Too far for one move: it Dashes as far along the way as it can, and stops
+    // where there's room to stand.
+    int budget = speed + current_speed(monster);
+    std::vector<Square> path = field.path_to(best);
+    size_t stop = 0;
+    for (size_t k = 0; k < path.size() && field.cost(path[k]) <= budget; ++k) {
+        if (field.can_end(path[k])) stop = k + 1;
+    }
+    path.resize(stop);
+    log(self.name + " dashes toward " + name + ".");
+    walk(monster, path, field);
+    return false;
+}
+
 // --- Turns -------------------------------------------------------------------
 
 bool Encounter::has_inspiration() const {
@@ -446,6 +739,7 @@ bool Encounter::has_inspiration() const {
 }
 
 void Encounter::roll_initiative() {
+    if (map_) place_combatants();
     // The day's fighting has begun: prepared spells are fixed until a long rest.
     for (auto& character : characters_) {
         if (character.may_prepare) {
@@ -604,6 +898,7 @@ void Encounter::start_turn(int index) {
     bool prone = std::any_of(effects_.begin(), effects_.end(), [index](const ActiveEffect& e) {
         return e.target == index && e.kind == EffectKind::Condition && e.condition == Condition::Prone;
     });
+    bool stood_up = false;
     if (prone && combatant.current_hp > 0 && !is_incapacitated(effects_, index)) {
         effects_.erase(std::remove_if(effects_.begin(), effects_.end(),
                                       [index](const ActiveEffect& e) {
@@ -612,6 +907,10 @@ void Encounter::start_turn(int index) {
                                       }),
                        effects_.end());
         log(combatant.name + " stands up.");
+        stood_up = true;
+    }
+    if (map_) {  // standing up costs half the creature's speed (PHB ch. 9)
+        turn_.movement_left = std::max(0, current_speed(index) - (stood_up ? combatant.speed / 2 : 0));
     }
 }
 
@@ -749,7 +1048,7 @@ int Encounter::spend_lowest_slot(int index, const Spell& spell) {
 void Encounter::hellish_rebuke(int index, int attacker_index) {
     Combatant& rebuker = combatants_[static_cast<size_t>(index)];
     Combatant& attacker = combatants_[static_cast<size_t>(attacker_index)];
-    if (attacker.current_hp <= 0 || rebuker.armor_not_proficient) return;
+    if (attacker.current_hp <= 0 || rebuker.armor_not_proficient || !within(index, attacker_index, 60)) return;
     const Spell* rebuke = reaction_spell(index, "Hellish Rebuke");
     if (!rebuke) return;
     const Spell spell = *rebuke;
@@ -852,16 +1151,24 @@ void Encounter::resolve_monster_turn(Combatant& monster) {
         }
     }
     if (monster.breath && monster.breath_ready) {
-        use_breath(monster_index, candidates);
-        return;
+        // On a map, only those within the breath's reach are caught; with nobody there it waits.
+        std::vector<int> caught;
+        for (int index : candidates) {
+            if (within(monster_index, index, monster.breath->range_ft)) caught.push_back(index);
+        }
+        if (!caught.empty()) {
+            use_breath(monster_index, caught);
+            return;
+        }
     }
     if (monster.spellcasting && monster_cast(monster_index, candidates)) return;
 
-    int target = pick_target(monster_index, candidates);
+    int target = map_ ? -1 : pick_target(monster_index, candidates);
     if (monster.monster_attacks.empty()) return;
 
     // Multiattack: every attack, each `count` times; otherwise just the first.
     std::vector<const MonsterAttack*> sequence;
+    bool multiattack = false;
     bool prefers = std::any_of(monster.monster_attacks.begin(), monster.monster_attacks.end(),
                                [](const MonsterAttack& a) { return a.preferred; });
     if (prefers) {
@@ -873,19 +1180,52 @@ void Encounter::resolve_monster_turn(Combatant& monster) {
     } else if (monster.multiattack.empty()) {
         sequence.push_back(&monster.monster_attacks.front());
     } else {
-        log(monster.name + " uses Multiattack: " + monster.multiattack + ".");
+        multiattack = true;
         for (const auto& stat : monster.monster_attacks) {
             for (int n = 0; n < stat.count; ++n) sequence.push_back(&stat);
         }
     }
+    // Whether an attack reaches a target from where the monster stands.
+    auto reaches = [&](const MonsterAttack& stat, int index) {
+        if (!map_) return true;
+        int limit = !stat.ranged ? stat.reach_ft : stat.long_range_ft > 0 ? stat.long_range_ft : INT_MAX;
+        return distance_between(monster_index, index) <= limit;
+    };
+    if (map_) {
+        // Moving first: close to the reach of the shortest melee attack (so
+        // every attack lands), or to a ranged attack's normal range.
+        bool ranged = sequence.front()->ranged;
+        int range = INT_MAX;
+        int long_range = 0;
+        for (const MonsterAttack* stat : sequence) {
+            if (stat->ranged != ranged) continue;
+            range = std::min(range, ranged ? (stat->range_ft > 0 ? stat->range_ft : INT_MAX) : stat->reach_ft);
+            long_range = std::max(long_range, stat->long_range_ft);
+        }
+        // Anyone it can't get to at all (walled off, or hemmed in) is left
+        // out, unless that's everyone.
+        int needed = std::max(range, long_range);
+        auto open = reachable_within(monster_index, candidates, needed, INT_MAX);
+        if (open.empty()) open = candidates;
+        auto reachable = reachable_within(monster_index, open, needed, turn_.movement_left);
+        target = pick_target(monster_index, open, &reachable);
+        if (!approach(monster_index, target, range, long_range)) return;
+    }
+    if (multiattack) log(monster.name + " uses Multiattack: " + monster.multiattack + ".");
     for (const MonsterAttack* stat : sequence) {
-        if (combatants_[static_cast<size_t>(target)].current_hp <= 0) {
-            // The target dropped: the rest of the attacks go to someone still up.
+        if (combatants_[static_cast<size_t>(target)].current_hp <= 0 || !reaches(*stat, target)) {
+            // The target dropped (or is out of this attack's reach): the rest
+            // of the attacks go to someone still up within reach.
             std::vector<int> still_up;
             for (int candidate : candidates) {
-                if (combatants_[static_cast<size_t>(candidate)].current_hp > 0) still_up.push_back(candidate);
+                if (combatants_[static_cast<size_t>(candidate)].current_hp > 0 && reaches(*stat, candidate)) {
+                    still_up.push_back(candidate);
+                }
             }
-            if (still_up.empty()) break;
+            if (still_up.empty()) {
+                if (map_) continue;  // this attack can't reach anyone; a later one might
+                break;
+            }
             target = pick_target(monster_index, still_up);
         }
         WeaponAttack attack;
@@ -1768,6 +2108,7 @@ std::vector<int> Encounter::attack_targets() const {
         if (candidate.current_hp <= 0) continue;
         if (party_side(candidate) == party_side(actor)) continue;  // only the opposing side
         if (charmed_by(actor_index, i)) continue;
+        if (!weapon_reaches(actor_index, i)) continue;
         targets.push_back(i);
     }
     return targets;
@@ -1826,7 +2167,8 @@ std::vector<int> Encounter::spell_target_candidates(const Spell& spell) const {
     for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
         const auto& candidate = combatants_[static_cast<size_t>(i)];
         if (spell.resolution == SpellResolution::Revive) {  // only the dead, and only this fight's
-            if (candidate.is_character && candidate.death_saves.dead && candidate.died_this_fight) {
+            if (candidate.is_character && candidate.death_saves.dead && candidate.died_this_fight &&
+                (actor_index < 0 || within(actor_index, i, spell_range_ft(spell.range_text)))) {
                 candidates.push_back(i);
             }
             continue;
@@ -1860,6 +2202,8 @@ std::vector<int> Encounter::spell_target_candidates(const Spell& spell) const {
                             candidate.creature_type == spell.target_creature_type);
                 break;
         }
+        // On a map, within the spell's range ("Self (15-foot cone)" reaches 15 feet).
+        if (eligible && actor_index >= 0 && !within(actor_index, i, spell_range_ft(spell.range_text))) eligible = false;
         if (eligible) candidates.push_back(i);
     }
     return candidates;
@@ -1871,7 +2215,7 @@ std::vector<int> Encounter::stabilize_targets() const {
     for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
         const auto& candidate = combatants_[static_cast<size_t>(i)];
         if (candidate.is_character && candidate.current_hp <= 0 && !candidate.death_saves.stable &&
-            !candidate.death_saves.dead) {
+            !candidate.death_saves.dead && within(current_index(), i, kSquareFeet)) {
             targets.push_back(i);
         }
     }
@@ -1966,10 +2310,13 @@ std::vector<Encounter::BonusActionOption> Encounter::bonus_action_options() cons
     }
     if (actor.class_name == "Rogue" && actor.level >= 2) {
         options.push_back({BonusAction::CunningDash, "Cunning Action: Dash",
-                           "Double your movement this turn (shown only: there's no map).", BonusTarget::None});
+                           map_ ? "Gain your speed again in movement this turn."
+                                : "Double your movement this turn (shown only: there's no map).",
+                           BonusTarget::None});
         options.push_back({BonusAction::CunningDisengage, "Cunning Action: Disengage",
-                           "Your movement doesn't provoke opportunity attacks this turn (shown only: there's no map "
-                           "or reactions yet).",
+                           map_ ? "Your movement doesn't provoke opportunity attacks this turn."
+                                : "Your movement doesn't provoke opportunity attacks this turn (shown only: there's "
+                                  "no map).",
                            BonusTarget::None});
     }
     if (uses(Feature::BardicInspiration) > 0 && !bonus_action_targets(BonusTarget::Ally).empty()) {
@@ -1998,11 +2345,14 @@ std::vector<Encounter::BonusActionOption> Encounter::bonus_action_options() cons
                            "your next turn, and you have advantage on DEX saves.",
                            BonusTarget::None});
         options.push_back({BonusAction::StepOfTheWindDash, "Step of the Wind: Dash" + ki,
-                           "Dash as a bonus action, and your jump distance doubles (shown only: there's no map).",
+                           map_ ? "Dash as a bonus action: gain your speed again in movement this turn."
+                                : "Dash as a bonus action, and your jump distance doubles (shown only: there's no map).",
                            BonusTarget::None});
         options.push_back({BonusAction::StepOfTheWindDisengage, "Step of the Wind: Disengage" + ki,
-                           "Disengage as a bonus action, and your jump distance doubles (shown only: there's no map "
-                           "or reactions yet).",
+                           map_ ? "Disengage as a bonus action: your movement doesn't provoke opportunity attacks "
+                                  "this turn."
+                                : "Disengage as a bonus action, and your jump distance doubles (shown only: there's "
+                                  "no map).",
                            BonusTarget::None});
     }
     return options;
@@ -2033,8 +2383,12 @@ std::vector<int> Encounter::bonus_action_targets(BonusTarget target) const {
     for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
         const auto& candidate = combatants_[static_cast<size_t>(i)];
         if (candidate.current_hp <= 0) continue;
-        if (target == BonusTarget::Ally && party_side(candidate) && i != actor) targets.push_back(i);
-        if (target == BonusTarget::Enemy && !party_side(candidate) && !(actor >= 0 && charmed_by(actor, i))) {
+        // Bardic Inspiration reaches 60 feet; the enemy bonus actions are melee strikes.
+        if (target == BonusTarget::Ally && party_side(candidate) && i != actor && within(actor, i, 60)) {
+            targets.push_back(i);
+        }
+        if (target == BonusTarget::Enemy && !party_side(candidate) && !(actor >= 0 && charmed_by(actor, i)) &&
+            within(actor, i, combatants_[static_cast<size_t>(actor)].reach_ft)) {
             targets.push_back(i);
         }
     }
@@ -2118,9 +2472,11 @@ bool Encounter::use_bonus_action(BonusAction kind, int target) {
                 " sorcery points become a " + ordinal(target) + "-level spell slot.");
             break;
         case BonusAction::CunningDash:
+            if (map_) turn_.movement_left += current_speed(index);
             log(actor.name + " takes the Dash action as a bonus action (Cunning Action).");
             break;
         case BonusAction::CunningDisengage:
+            turn_.disengaged = true;
             log(actor.name + " takes the Disengage action as a bonus action (Cunning Action).");
             break;
         case BonusAction::BardicInspiration: {
@@ -2195,11 +2551,13 @@ bool Encounter::use_bonus_action(BonusAction kind, int target) {
         case BonusAction::StepOfTheWindDash:
             spend_feature(character, Feature::Ki, actor.class_name);
             changed(actor.character_id);
+            if (map_) turn_.movement_left += current_speed(index);
             log(actor.name + " spends 1 ki on Step of the Wind and takes the Dash action as a bonus action.");
             break;
         case BonusAction::StepOfTheWindDisengage:
             spend_feature(character, Feature::Ki, actor.class_name);
             changed(actor.character_id);
+            turn_.disengaged = true;
             log(actor.name + " spends 1 ki on Step of the Wind and takes the Disengage action as a bonus action.");
             break;
     }
@@ -2255,7 +2613,9 @@ std::vector<int> Encounter::lay_on_hands_targets() const {
     if (lay_on_hands_pool() <= 0) return targets;
     for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
         const auto& candidate = combatants_[static_cast<size_t>(i)];
-        if (party_side(candidate) && !candidate.death_saves.dead) targets.push_back(i);
+        if (party_side(candidate) && !candidate.death_saves.dead && within(current_index(), i, kSquareFeet)) {
+            targets.push_back(i);
+        }
     }
     return targets;
 }
@@ -2389,7 +2749,21 @@ bool Encounter::attack(int target_index, int attack_bonus, int damage_dice_count
 
 bool Encounter::dash() {
     if (!can_take_action()) return false;
-    log(current()->name + " takes the Dash action.");
+    if (map_) {
+        turn_.movement_left += current_speed(current_index());
+        log(current()->name + " takes the Dash action (" + std::to_string(turn_.movement_left) + " ft of movement left).");
+    } else {
+        log(current()->name + " takes the Dash action.");
+    }
+    use_action();
+    check_for_victory_or_defeat();
+    return true;
+}
+
+bool Encounter::disengage() {
+    if (!can_take_action()) return false;
+    turn_.disengaged = true;
+    log(current()->name + " takes the Disengage action: moving won't provoke opportunity attacks this turn.");
     use_action();
     check_for_victory_or_defeat();
     return true;
@@ -2887,11 +3261,15 @@ const Spell* Encounter::spell_named(const std::string& name) const {
     return nullptr;
 }
 
-int Encounter::pick_target(int chooser, const std::vector<int>& candidates) {
+int Encounter::pick_target(int chooser, const std::vector<int>& candidates, const std::vector<int>* reachable) {
     if (candidates.empty()) return -1;
     Mind mind = creature_mind(combatants_[static_cast<size_t>(chooser)]);
     std::vector<int> weights;
-    for (int index : candidates) weights.push_back(target_weight(mind, combatants_[static_cast<size_t>(index)]));
+    for (int index : candidates) {
+        int weight = target_weight(mind, combatants_[static_cast<size_t>(index)]);
+        if (reachable && std::find(reachable->begin(), reachable->end(), index) != reachable->end()) weight *= 2;
+        weights.push_back(weight);
+    }
     bool even = std::all_of(weights.begin(), weights.end(), [&](int w) { return w == weights.front(); });
     if (even) return candidates[static_cast<size_t>(dice_.roll(static_cast<int>(candidates.size()), 1).front() - 1)];
     int total = 0;
@@ -2977,20 +3355,29 @@ bool Encounter::monster_cast(int monster_index, const std::vector<int>& candidat
                (s.resolution == SpellResolution::Attack || s.resolution == SpellResolution::Save ||
                 s.resolution == SpellResolution::AutoHit);
     };
+    // The candidates within a spell's range (all of them without a map).
+    auto in_range = [&](const Spell& spell) {
+        std::vector<int> pool;
+        for (int index : candidates) {
+            if (within(monster_index, index, spell_range_ft(spell.range_text))) pool.push_back(index);
+        }
+        return pool;
+    };
     const Spell* choice = nullptr;
     std::vector<int> targets;
     int slot = 0;
-    // 1. An area spell when two or more are standing.
+    // 1. An area spell when two or more are standing (within its range).
     if (candidates.size() >= 2) {
         for (const Spell* spell : known) {
             if (spell->level == 0 || !deals_damage(*spell) || spell->max_targets < 2 || lowest_slot(spell->level) == 0) {
                 continue;
             }
+            if (in_range(*spell).size() < 2) continue;
             if (!choice || spell->level > choice->level) choice = spell;
         }
         if (choice) {  // the ones it most wants, when there are more than it can catch
             slot = lowest_slot(choice->level);
-            std::vector<int> preferred = by_preference(monster_index, candidates);
+            std::vector<int> preferred = by_preference(monster_index, in_range(*choice));
             targets = std::vector<int>(preferred.begin(),
                                        preferred.begin() + std::min<long>(choice->max_targets, static_cast<long>(preferred.size())));
         }
@@ -3001,7 +3388,7 @@ bool Encounter::monster_cast(int monster_index, const std::vector<int>& candidat
             bool control = spell->level > 0 && spell->resolution == SpellResolution::Save && spell->dice_count == 0 &&
                            !spell->effects.empty();
             if (!control || lowest_slot(spell->level) == 0) continue;
-            for (int index : by_preference(monster_index, candidates)) {
+            for (int index : by_preference(monster_index, in_range(*spell))) {
                 if (!spell->target_creature_type.empty() &&
                     combatants_[static_cast<size_t>(index)].creature_type != spell->target_creature_type) {
                     continue;
@@ -3018,8 +3405,28 @@ bool Encounter::monster_cast(int monster_index, const std::vector<int>& candidat
             if (choice) break;
         }
     }
-    // 3. The strongest single-target damage spell it has a slot for, else a damage cantrip.
-    int pick = candidates.empty() ? -1 : pick_target(monster_index, candidates);
+    // 3. The strongest single-target damage spell it has a slot for, else a
+    // damage cantrip. On a map, the strongest with someone in range.
+    if (!choice && map_) {
+        for (const Spell* spell : known) {
+            if (!deals_damage(*spell) || (spell->level > 0 && lowest_slot(spell->level) == 0)) continue;
+            if (in_range(*spell).empty()) continue;
+            if (!choice || spell->level > choice->level) choice = spell;
+        }
+        if (choice) {
+            std::vector<int> pool = in_range(*choice);
+            slot = choice->level == 0 ? 0 : lowest_slot(choice->level);
+            int count = std::min(spell_max_targets(*choice, magic.caster_level, std::max(slot, choice->level)),
+                                 static_cast<int>(pool.size()));
+            int pick = pick_target(monster_index, pool);
+            targets = {pick};
+            for (int index : pool) {
+                if (static_cast<int>(targets.size()) >= count) break;
+                if (index != pick) targets.push_back(index);
+            }
+        }
+    }
+    int pick = candidates.empty() || map_ ? -1 : pick_target(monster_index, candidates);
     if (!choice && pick >= 0) {
         for (const Spell* spell : known) {
             if (!deals_damage(*spell) || (spell->level > 0 && lowest_slot(spell->level) == 0)) continue;
@@ -3124,7 +3531,13 @@ bool Encounter::wild_shape(const std::string& beast_name) {
     form.attack_name = druid.attack_name;
     form.attack_damage_type = druid.attack_damage_type;
     form.attacks_per_action = druid.attacks_per_action;
+    form.speed = druid.speed;
+    form.reach_ft = druid.reach_ft;
+    form.range_ft = druid.range_ft;
+    form.long_range_ft = druid.long_range_ft;
     druid.druid_form = form;
+    // The beast keeps the druid's space: no Wild Shape form is bigger than Medium yet.
+    druid.speed = beast->speed;
 
     druid.armor_class = beast->armor_class;
     druid.current_hp = beast->hit_points;
@@ -3166,6 +3579,10 @@ std::string Encounter::revert_wild_shape(int index, const std::string& reason) {
     druid.attack_name = form.attack_name;
     druid.attack_damage_type = form.attack_damage_type;
     druid.attacks_per_action = form.attacks_per_action;
+    druid.speed = form.speed;
+    druid.reach_ft = form.reach_ft;
+    druid.range_ft = form.range_ft;
+    druid.long_range_ft = form.long_range_ft;
     druid.monster_attacks.clear();
     druid.multiattack.clear();
     druid.ability_scores = {10, 10, 10, 10, 10, 10};
@@ -3292,7 +3709,7 @@ bool Encounter::channel_divinity(Channel kind) {
             for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
                 Combatant& foe = combatants_[static_cast<size_t>(i)];
                 bool fits = foe.creature_type == "Undead" || (unholy && foe.creature_type == "Fiend");
-                if (party_side(foe) || foe.current_hp <= 0 || !fits) continue;
+                if (party_side(foe) || foe.current_hp <= 0 || !fits || !within(index, i, 30)) continue;
                 any = true;
                 std::string detail;
                 bool saved = roll_save(i, Ability::Wisdom, dc, detail);
@@ -3322,7 +3739,9 @@ bool Encounter::channel_divinity(Channel kind) {
             std::vector<int> hurt;
             for (int i = 0; i < static_cast<int>(combatants_.size()); ++i) {
                 const Combatant& c = combatants_[static_cast<size_t>(i)];
-                if (party_side(c) && !c.death_saves.dead && c.current_hp < c.max_hp / 2) hurt.push_back(i);
+                if (party_side(c) && !c.death_saves.dead && c.current_hp < c.max_hp / 2 && within(index, i, 30)) {
+                    hurt.push_back(i);
+                }
             }
             std::stable_sort(hurt.begin(), hurt.end(), [&](int a, int b) {
                 const Combatant& x = combatants_[static_cast<size_t>(a)];

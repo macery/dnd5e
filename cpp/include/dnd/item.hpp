@@ -32,6 +32,9 @@ struct WeaponStats {
     bool reach = false;
     bool loading = false;
     bool ammunition = false;
+    // Normal and long range in feet, for ranged and thrown weapons; 0 otherwise.
+    int range_ft = 0;
+    int long_range_ft = 0;
 };
 
 enum class ArmorType { Light, Medium, Heavy, Shield };

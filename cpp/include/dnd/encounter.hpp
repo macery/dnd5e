@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "dnd/battle_map.hpp"
 #include "dnd/character.hpp"
 #include "dnd/class_features.hpp"
 #include "dnd/dice.hpp"
@@ -47,6 +48,18 @@ struct Combatant {
     bool attack_great_weapon_fighting = false;  // Fighting Style: reroll 1s and 2s on damage dice
     bool attack_magical = false;                // the weapon counts as magical (WeaponAttack::magical)
     std::string attack_damage_type;             // "slashing", ...
+    // On a battle map (docs/battle-map.md): where it stands (the top-left
+    // square of its space), how many squares a side its space is, and its
+    // walking speed. Characters' weapon reach and range are here too;
+    // monsters' are on their monster_attacks.
+    Square position;
+    bool placed = false;
+    CreatureSize size = CreatureSize::Medium;
+    int size_squares = 1;
+    int speed = 30;
+    int reach_ft = 5;
+    int range_ft = 0;
+    int long_range_ft = 0;
 
     // Characters only: class features (dnd/class_features.hpp).
     std::string class_name;
@@ -93,6 +106,10 @@ struct Combatant {
         std::string attack_name;
         std::string attack_damage_type;
         int attacks_per_action = 1;
+        int speed = 30;
+        int reach_ft = 5;
+        int range_ft = 0;
+        int long_range_ft = 0;
     };
     std::optional<DruidForm> druid_form;
     // Characters only: the *raise dead* penalty (Character::revival_penalty),
@@ -248,6 +265,33 @@ public:
     // changes) unless the shares cover exactly the pending loot, item by
     // item, and go only to loot_recipients().
     bool divide_loot(const std::vector<LootShare>& shares);
+
+    // --- The battle map (docs/battle-map.md) -----------------------------------
+    // The fight happens on `map` once one is set (before rolling initiative).
+    // With no map nothing has a position: every attack and spell reaches, and
+    // nobody moves.
+    void set_map(BattleMap map);
+    const BattleMap* map() const { return map_ ? &*map_ : nullptr; }
+    // Puts a combatant with the top-left of its space on `square` (tests, and
+    // hand-made maps later). False if it doesn't fit there. Anyone not placed
+    // when initiative is rolled starts on their side's edge: the party on the
+    // left, the monsters on the right.
+    bool set_position(int index, Square square);
+    Footprint footprint(int index) const;
+    // Feet between two combatants' spaces; 0 without a map.
+    int distance_between(int a, int b) const;
+    // A combatant's walking speed right now: 0 while grappled, restrained, or
+    // unable to move; halved by exhaustion 2; less any speed reductions.
+    int current_speed(int index) const;
+    // The current character's movement left this turn, in feet.
+    int movement_left() const { return turn_.movement_left; }
+    // Where the current character could end a move now, its own square included.
+    std::vector<Square> move_destinations() const;
+    // Walks the current character to `destination` by the cheapest path,
+    // provoking opportunity attacks on the way unless they Disengaged. Moving
+    // takes no action and can be split around actions. False, with nothing
+    // spent, if it isn't within the movement left.
+    bool move_to(Square destination);
 
     // --- Turns ---------------------------------------------------------------
     // (Re)rolls initiative for everyone and runs monster turns until a living
@@ -423,6 +467,8 @@ public:
                 AttackOptions options = {});
     bool dash();
     bool dodge();
+    // Disengage: moving doesn't provoke opportunity attacks for the rest of the turn.
+    bool disengage();
     bool drink_potion(int item_id);
     // Stabilize a dying ally: a DC 10 WIS (Medicine) check, or automatic with a
     // Healer's Kit (not used up; kit uses aren't tracked yet).
@@ -571,7 +617,9 @@ private:
     void resolve_monster_turn(Combatant& monster);
     // The target `chooser` goes for among `candidates` (dnd/tactics.hpp): a
     // weighted roll. When every weight is the same, it's a plain d(n).
-    int pick_target(int chooser, const std::vector<int>& candidates);
+    // Targets in `reachable` (if given) weigh double: on a map, the ones it
+    // can reach this turn.
+    int pick_target(int chooser, const std::vector<int>& candidates, const std::vector<int>* reachable = nullptr);
     // `candidates` in the order `chooser` prefers them (ties keep their order).
     std::vector<int> by_preference(int chooser, std::vector<int> candidates) const;
     void check_for_victory_or_defeat();
@@ -591,6 +639,34 @@ private:
     // Mage Armor or Aid on a character: saved on the Character so it lasts
     // past the fight, and the combatant's AC and HP follow. Returns the outcome.
     std::string apply_lasting(const Spell& spell, int slot, int target_index);
+
+    // The battle map (docs/battle-map.md).
+    // True without a map; otherwise whether `b` is within `feet` of `a`.
+    bool within(int a, int b, int feet) const;
+    // `target` is in reach (melee) or long range (ranged) of `attacker`'s weapon.
+    bool weapon_reaches(int attacker, int target) const;
+    // Starting places for everyone not yet placed (see set_position).
+    void place_combatants();
+    // Whether `index` takes up its space: anyone not dead (a dying
+    // character's body still fills its square).
+    bool occupies_space(int index) const;
+    // Everyone else's space, as `mover` sees it (allies can be passed through).
+    std::vector<Obstacle> obstacles_for(int mover) const;
+    // Walks `mover` along `path` (from `field`), logging the move and making
+    // opportunity attacks against it. Stops early if it drops. Returns the feet walked.
+    int walk(int mover, const std::vector<Square>& path, const MoveField& field);
+    // The melee attack `reactor` would make as an opportunity attack, and its
+    // reach; nullopt if it has none or can't react against `mover` now.
+    std::optional<std::pair<WeaponAttack, const MonsterAttack*>> opportunity_attack_for(int reactor, int mover) const;
+    // A monster's move toward `target` so that it's within `range_ft` (and
+    // `long_range_ft`, if more, as a fallback from where it stands). Dashes
+    // when the target is too far for one move. True if it ends in range with
+    // its action still free.
+    bool approach(int monster, int target, int range_ft, int long_range_ft = 0);
+    // The candidates `monster` could get within `range_ft` of by walking at
+    // most `budget_ft` (its movement this turn, or INT_MAX for at all).
+    std::vector<int> reachable_within(int monster, const std::vector<int>& candidates, int range_ft,
+                                      int budget_ft) const;
 
     void log(std::string text);
     void changed(int character_id);
@@ -624,6 +700,7 @@ private:
     std::vector<EncounterEvent> events_;
     std::vector<ActiveEffect> effects_;
     int next_effect_id_ = 1;
+    std::optional<BattleMap> map_;
 };
 
 }  // namespace dnd

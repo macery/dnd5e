@@ -137,8 +137,9 @@ constexpr const char* kItemColumns =
     "ArmorStats.ItemID, ArmorStats.ArmorType, ArmorStats.BaseAC, ArmorStats.MaxDexBonus, "
     "ArmorStats.StrengthRequirement, ArmorStats.StealthDisadvantage, "
     "Items.Rarity, Items.BaseItem, Items.MagicBonus, Items.RequiresAttunement, Items.AcBonus, Items.SaveBonus, "
-    "Items.UnarmoredAcBonus, Items.SetsAbility, Items.SetsAbilityTo, Items.ScrollSpellID, Items.Uses";
-constexpr int kItemColumnCount = 41;
+    "Items.UnarmoredAcBonus, Items.SetsAbility, Items.SetsAbilityTo, Items.ScrollSpellID, Items.Uses, "
+    "WeaponStats.RangeFt, WeaponStats.LongRangeFt";
+constexpr int kItemColumnCount = 43;
 constexpr const char* kItemJoins =
     " LEFT JOIN WeaponStats ON WeaponStats.ItemID = Items.ItemID"
     " LEFT JOIN ArmorStats ON ArmorStats.ItemID = Items.ItemID";
@@ -194,6 +195,10 @@ Item read_item_row(sqlite3_stmt* stmt) {
     item.sets_ability_to = sqlite3_column_int(stmt, 38);
     item.scroll_spell_id = sqlite3_column_int(stmt, 39);
     item.uses = sqlite3_column_int(stmt, 40);
+    if (item.weapon) {
+        item.weapon->range_ft = sqlite3_column_int(stmt, 41);
+        item.weapon->long_range_ft = sqlite3_column_int(stmt, 42);
+    }
     return item;
 }
 
@@ -380,7 +385,7 @@ std::vector<Monster> Repository::get_monsters() const {
         "DamageVulnerabilities, DamageImmunities, ConditionImmunities, Multiattack, Traits, NonmagicalWeapons, "
         "BreathName, BreathDiceCount, BreathDiceSides, BreathDamageType, BreathSaveAbility, BreathSaveDC, "
         "BreathRecharge, BreathTargets, BreathPetrifying, CasterLevel, SpellSaveDC, SpellAttackBonus, "
-        "SpellAbilityModifier, SpellSlots, Spells "
+        "SpellAbilityModifier, SpellSlots, Spells, Speed, Size, BreathRangeFt "
         "FROM Monsters ORDER BY ChallengeRating, Name;");
     std::vector<Monster> monsters;
     while (sqlite3_step(stmt.get()) == SQLITE_ROW) {
@@ -406,6 +411,8 @@ std::vector<Monster> Repository::get_monsters() const {
         monster.multiattack = column_text(stmt.get(), 16);
         monster.traits = split_list(column_text(stmt.get(), 17));
         monster.damage.nonmagical_weapons = column_text(stmt.get(), 18);
+        monster.speed = sqlite3_column_int(stmt.get(), 34);
+        monster.size = creature_size_from_name(column_text(stmt.get(), 35));
         if (std::string breath = column_text(stmt.get(), 19); !breath.empty()) {
             MonsterBreath b;
             b.name = breath;
@@ -417,6 +424,7 @@ std::vector<Monster> Repository::get_monsters() const {
             b.recharge = sqlite3_column_int(stmt.get(), 25);
             b.max_targets = sqlite3_column_int(stmt.get(), 26);
             b.petrifying = sqlite3_column_int(stmt.get(), 27) != 0;
+            b.range_ft = sqlite3_column_int(stmt.get(), 36);
             monster.breath = b;
         }
         if (int caster_level = sqlite3_column_int(stmt.get(), 28); caster_level > 0) {
@@ -442,7 +450,7 @@ std::vector<Monster> Repository::get_monsters() const {
     Statement attacks(db_,
         "SELECT MonsterID, Name, AttackBonus, DamageDiceCount, DamageDiceSides, DamageBonus, DamageType, Ranged, "
         "ExtraDiceCount, ExtraDiceSides, ExtraDamageType, OnHitSaveAbility, OnHitSaveDC, OnHitCondition, Count, "
-        "OnHitRounds, OnHitRepeatSave, Preferred, LifeDrainDC FROM MonsterAttacks "
+        "OnHitRounds, OnHitRepeatSave, Preferred, LifeDrainDC, ReachFt, RangeFt, LongRangeFt FROM MonsterAttacks "
         "ORDER BY MonsterID, Position, MonsterAttackID;");
     while (sqlite3_step(attacks.get()) == SQLITE_ROW) {
         int monster_id = sqlite3_column_int(attacks.get(), 0);
@@ -470,6 +478,9 @@ std::vector<Monster> Repository::get_monsters() const {
         attack.on_hit_repeat_save = sqlite3_column_int(attacks.get(), 16) != 0;
         attack.preferred = sqlite3_column_int(attacks.get(), 17) != 0;
         attack.life_drain_dc = sqlite3_column_int(attacks.get(), 18);
+        attack.reach_ft = sqlite3_column_int(attacks.get(), 19);
+        attack.range_ft = sqlite3_column_int(attacks.get(), 20);
+        attack.long_range_ft = sqlite3_column_int(attacks.get(), 21);
         owner->attacks.push_back(std::move(attack));
     }
     return monsters;

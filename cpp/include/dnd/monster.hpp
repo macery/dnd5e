@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 
+#include "dnd/battle_map.hpp"
 #include "dnd/damage.hpp"
 #include "dnd/effects.hpp"
 #include "dnd/rules.hpp"
@@ -21,6 +22,11 @@ struct MonsterAttack {
     int damage_bonus = 0;
     std::string damage_type;  // "piercing", ...
     bool ranged = false;
+    // On a battle map (docs/battle-map.md): a melee attack's reach, and a
+    // ranged attack's normal and long range, in feet.
+    int reach_ft = 5;
+    int range_ft = 0;
+    int long_range_ft = 0;
     int extra_dice_count = 0;  // 0 = no extra damage
     int extra_dice_sides = 0;
     std::string extra_damage_type;
@@ -31,7 +37,7 @@ struct MonsterAttack {
     bool on_hit_repeat_save = false;  // the target repeats the save at the end of each of its turns
     int count = 1;  // made this many times per turn (Multiattack)
     // Monsters with a preferred attack use only those (archers, rock-throwers;
-    // docs/content-5-10.md) -- there's no map to make them close in.
+    // docs/content-5-10.md).
     bool preferred = false;
     // Life Drain (Wight, Wraith): on a hit, a CON save at this DC or the
     // target's max HP drops by the damage until a long rest. 0 = none.
@@ -50,6 +56,7 @@ struct MonsterBreath {
     int recharge = 5;
     int max_targets = 4;          // a cone or a line, without a map
     bool petrifying = false;      // Gorgon: restrained, then petrified on a second failure
+    int range_ft = 30;            // on a battle map: only targets this close are caught
 };
 
 // A spellcaster's magic (Cult Fanatic, Mage): seeded spells by name, slots
@@ -65,8 +72,7 @@ struct MonsterSpellcasting {
 
 // A seeded SRD 5.1 stat block (docs/monsters-and-encounters.md).
 // Deliberately excludes skills/saves/proficiency (5e monsters' bonuses are
-// hand-picked exceptions, not a PC-style formula) and fields nothing uses
-// yet (speed, size).
+// hand-picked exceptions, not a PC-style formula).
 struct Monster {
     int monster_id = 0;
     std::string name;
@@ -79,6 +85,8 @@ struct Monster {
     int wisdom = 10;
     int charisma = 10;
     double challenge_rating = 0.0;
+    int speed = 30;  // walking feet per turn (a flier's flying speed: flight isn't modeled)
+    CreatureSize size = CreatureSize::Medium;
 
     std::string creature_type;  // "Humanoid", "Undead", "Beast", "Fiend", ...
     DamageTraits damage;

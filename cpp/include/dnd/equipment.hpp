@@ -88,6 +88,11 @@ struct WeaponAttack {
     // Counts as magical against creatures that resist nonmagical weapons: a +N
     // weapon, a warlock's pact weapon, or a monk's unarmed strike from level 6.
     bool magical = false;
+    // On a battle map: a melee attack's reach, and a ranged attack's normal
+    // and long range, in feet.
+    int reach_ft = 5;
+    int range_ft = 0;
+    int long_range_ft = 0;
 };
 
 // The attack with the wielded weapon, or an unarmed strike (1 + STR

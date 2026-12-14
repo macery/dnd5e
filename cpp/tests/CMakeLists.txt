@@ -11,6 +11,7 @@ list(APPEND CMAKE_MODULE_PATH "${catch2_SOURCE_DIR}/extras")
 add_executable(dnd_tests
     test_adventure.cpp
     test_adventure_run.cpp
+    test_battle_map.cpp
     test_character_creation.cpp
     test_character_io.cpp
     test_combat.cpp
@@ -34,6 +35,7 @@ add_executable(dnd_tests
     test_dice.cpp
     test_effects.cpp
     test_encounter.cpp
+    test_encounter_map.cpp
     test_encounter_difficulty.cpp
     test_equipment.cpp
     test_inventory.cpp

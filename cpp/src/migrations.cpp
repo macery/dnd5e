@@ -18,7 +18,7 @@ using detail::Statement;
 // for future schema changes -- never edit an existing one, since a
 // migration's sql is exactly what already ran on every database that has it
 // recorded in SchemaMigrations.
-constexpr std::array<Migration, 38> kMigrations = {{
+constexpr std::array<Migration, 39> kMigrations = {{
     {1, "initial schema: Players, Classes, Characters", R"sql(
         CREATE TABLE IF NOT EXISTS Players (
             PlayerID INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1215,6 +1215,56 @@ constexpr std::array<Migration, 38> kMigrations = {{
         ALTER TABLE Items ADD COLUMN Uses INTEGER NOT NULL DEFAULT 0;
         ALTER TABLE CharacterInventory ADD COLUMN UsesSpent INTEGER NOT NULL DEFAULT 0;
         UPDATE Items SET Uses = 10 WHERE Name = 'Healer''s Kit';
+    )sql"},
+    // The battle map (docs/battle-map.md): speed and size, reach, and range.
+    // Fliers get their flying speed, since flight isn't modeled.
+    {39, "add speed, size, reach, and range for the battle map", R"sql(
+        ALTER TABLE Monsters ADD COLUMN Speed INTEGER NOT NULL DEFAULT 30;
+        ALTER TABLE Monsters ADD COLUMN Size TEXT NOT NULL DEFAULT 'Medium';
+        ALTER TABLE Monsters ADD COLUMN BreathRangeFt INTEGER NOT NULL DEFAULT 30;
+        ALTER TABLE MonsterAttacks ADD COLUMN ReachFt INTEGER NOT NULL DEFAULT 5;
+        ALTER TABLE MonsterAttacks ADD COLUMN RangeFt INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE MonsterAttacks ADD COLUMN LongRangeFt INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE WeaponStats ADD COLUMN RangeFt INTEGER NOT NULL DEFAULT 0;
+        ALTER TABLE WeaponStats ADD COLUMN LongRangeFt INTEGER NOT NULL DEFAULT 0;
+
+        UPDATE Monsters SET Size = 'Small' WHERE Name IN ('Kobold', 'Goblin');
+        UPDATE Monsters SET Size = 'Large'
+            WHERE Name IN ('Dire Wolf', 'Ogre', 'Owlbear', 'Minotaur', 'Ettin', 'Troll', 'Bulette', 'Gorgon',
+                           'Young White Dragon', 'Young Green Dragon');
+        UPDATE Monsters SET Size = 'Huge' WHERE Name IN ('Hill Giant', 'Stone Giant');
+        UPDATE Monsters SET Speed = 20 WHERE Name = 'Zombie';
+        UPDATE Monsters SET Speed = 40
+            WHERE Name IN ('Wolf', 'Boar', 'Black Bear', 'Ogre', 'Owlbear', 'Minotaur', 'Ettin', 'Hill Giant',
+                           'Bulette', 'Gorgon', 'Young White Dragon', 'Stone Giant', 'Young Green Dragon');
+        UPDATE Monsters SET Speed = 50 WHERE Name IN ('Dire Wolf', 'Hell Hound', 'Panther');
+        UPDATE Monsters SET Speed = 60 WHERE Name = 'Wraith';
+
+        UPDATE MonsterAttacks SET ReachFt = 10
+            WHERE Name = 'Greatclub' AND MonsterID IN (SELECT MonsterID FROM Monsters WHERE Name = 'Hill Giant');
+        UPDATE MonsterAttacks SET ReachFt = 15
+            WHERE Name = 'Greatclub' AND MonsterID IN (SELECT MonsterID FROM Monsters WHERE Name = 'Stone Giant');
+        UPDATE MonsterAttacks SET ReachFt = 10
+            WHERE Name = 'Bite'
+              AND MonsterID IN (SELECT MonsterID FROM Monsters WHERE Name IN ('Young White Dragon', 'Young Green Dragon'));
+        UPDATE MonsterAttacks SET RangeFt = 100, LongRangeFt = 400 WHERE Name = 'Heavy Crossbow';
+        UPDATE MonsterAttacks SET RangeFt = 60, LongRangeFt = 240 WHERE Name = 'Rock';
+
+        UPDATE WeaponStats SET RangeFt = 20, LongRangeFt = 60
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name IN ('Dagger', 'Handaxe', 'Light Hammer', 'Spear', 'Trident', 'Dart')
+                                                         OR BaseItem IN ('Dagger', 'Handaxe', 'Light Hammer', 'Spear', 'Trident', 'Dart'));
+        UPDATE WeaponStats SET RangeFt = 30, LongRangeFt = 120
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name IN ('Javelin', 'Sling', 'Hand Crossbow')
+                                                         OR BaseItem IN ('Javelin', 'Sling', 'Hand Crossbow'));
+        UPDATE WeaponStats SET RangeFt = 25, LongRangeFt = 100
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name = 'Blowgun' OR BaseItem = 'Blowgun');
+        UPDATE WeaponStats SET RangeFt = 80, LongRangeFt = 320
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name IN ('Light Crossbow', 'Shortbow')
+                                                         OR BaseItem IN ('Light Crossbow', 'Shortbow'));
+        UPDATE WeaponStats SET RangeFt = 100, LongRangeFt = 400
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name = 'Heavy Crossbow' OR BaseItem = 'Heavy Crossbow');
+        UPDATE WeaponStats SET RangeFt = 150, LongRangeFt = 600
+            WHERE ItemID IN (SELECT ItemID FROM Items WHERE Name = 'Longbow' OR BaseItem = 'Longbow');
     )sql"},
 }};
 

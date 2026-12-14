@@ -272,6 +272,12 @@ WeaponAttack weapon_attack(const Character& stored, const std::string& class_nam
     attack.damage_bonus = ability;
     attack.damage_type = stats.damage_type;
     attack.melee = !stats.ranged;
+    // A thrown weapon is used in melee here; throwing it isn't modeled yet.
+    attack.reach_ft = stats.reach ? 10 : 5;
+    if (stats.ranged) {
+        attack.range_ft = stats.range_ft;
+        attack.long_range_ft = stats.long_range_ft;
+    }
 
     switch (fighting_style(character, class_name)) {
         case FightingStyle::Archery:

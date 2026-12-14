@@ -347,7 +347,13 @@ Phases 1 (core and data) and 2 (UI) are done; see [docs/magic-system.md](docs/ma
 - [x] **Conditions**: all 14 PHB conditions are wired into advantage, disadvantage, auto-fails, auto-crits, and skipped turns (`dnd/effects`). They're applied in play by *Charm Person*, the Wolf's knock-prone, and dropping to 0 HP. Hovering a status in combat explains each one. More sources will come as monsters and spells are added.
 - [x] **Death saving throws**: characters at 0 HP fall unconscious and roll death saves each turn. A natural 1 counts as two failures, and a natural 20 brings them back with 1 HP. Massive damage kills outright. Healing revives them, and the fight's end stabilizes them. Monsters ignore the dying. A **Stabilize** action (Medicine check, or automatic with a Healer's Kit) and *Spare the Dying* stabilize the dying. Death save pips show in combat, and the dead are marked and kept out of play.
 - [ ] **Revival**: a temple's *raise dead* is done (the Shop's Temple tab, with the −4 penalty that eases each long rest). Still to come: characters casting *Revivify*, *Raise Dead*, *Reincarnate*, *Resurrection*, and *True Resurrection* themselves, which needs the spells, their material components, and time tracking. The penalty doesn't touch skill checks yet; initiative is the only ability check in combat.
-- [ ] **More actions**: Disengage, Hide, and Ready. (Attack, Dash, Dodge, Help, Drink Potion, Cast a Spell, and Stabilize exist.) Most need positions or reactions to mean much without a map. Help works without one: it gives any other standing character advantage on their next attack roll, rather than tying it to an enemy within 5 feet. Monsters don't use it.
+- [ ] **Battle map** ([docs/battle-map.md](docs/battle-map.md)): a square grid with positions, movement, reach and range, opportunity attacks, and monsters that move.
+  - **Done:** phase 1, the grid rules and movement in `dndcore`. The app doesn't use them yet.
+  - **To do:**
+    - Phase 2: the map on the combat screen.
+    - Phase 3: area templates, cover, and range penalties.
+    - Phase 4: hand-made maps per fight, Hide and Ready, and the map-bound monster traits and spells.
+- [ ] **More actions**: Disengage (in the engine since the battle map's phase 1, not on the combat screen yet), Hide, and Ready. (Attack, Dash, Dodge, Help, Drink Potion, Cast a Spell, and Stabilize exist.) Most need positions or reactions to mean much without a map. Help works without one: it gives any other standing character advantage on their next attack roll, rather than tying it to an enemy within 5 feet. Monsters don't use it.
 - [x] **Monsters and encounter balance** ([docs/monsters-and-encounters.md](docs/monsters-and-encounters.md)):
   - Damage and creature types.
   - Multiattack and 13 SRD monsters from CR ½ to 5, with monster traits.
